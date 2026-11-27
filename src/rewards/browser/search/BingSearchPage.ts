@@ -4,10 +4,19 @@ import { isBrowserPageCrashed, isBrowserPageCrashError } from '../../../browser/
 import { URLs } from '../../../constants/urls'
 import { BaseActivity } from '../../shared/activities/BaseActivity'
 import { bingSearchBox, humanPreFocusPauseMs, humanType, submitSearch } from './HumanTyping'
+import type { BotContext } from '../../../core/BotContext'
+import type { AccountLocale } from '../../../util/Locale'
 
 const MAX_QUERY_ATTEMPTS = 5
 
 export class BingSearchPage extends BaseActivity {
+    constructor(
+        bot: BotContext,
+        private readonly market?: AccountLocale
+    ) {
+        super(bot)
+    }
+
     async submit(
         page: Page,
         query: string,
@@ -94,9 +103,20 @@ export class BingSearchPage extends BaseActivity {
     }
 
     async open(page: Page): Promise<void> {
-        await page.goto(URLs.bing.origin, {
+        const url = new URL(URLs.bing.origin)
+        if (this.market?.country) {
+            url.searchParams.set('cc', this.market.country)
+            url.searchParams.set('setmkt', this.market.locale)
+            url.searchParams.set('setlang', this.market.locale)
+        }
+        const response = await page.goto(url.toString(), {
             waitUntil: 'domcontentloaded',
             timeout: browserTimeout(this.bot, 'navigation')
         })
+        if (
+            this.market &&
+            (!(response?.ok() || response?.status() === 304) || new URL(page.url()).origin !== URLs.bing.origin)
+        )
+            throw new Error('Bing market homepage unavailable')
     }
 }

@@ -12,17 +12,11 @@ import { SearchQueryQueue } from '../../shared/query/SearchQueryQueue'
 import { formatSearchQuery } from '../../shared/query/QueryContext'
 import { BaseActivity } from '../../shared/activities/BaseActivity'
 import { BonusTracker } from '../../shared/search/BonusTracker'
-import { SearchProgress } from '../../shared/search/SearchProgress'
 import { BingSearchPage } from './BingSearchPage'
-import type { SearchTracker } from '../../shared/search/SearchTypes'
-import type { MissingSearchPoints } from '../../types/Points'
-import type { BotContext } from '../../../core/BotContext'
+import { BrowserSearchPoints } from './BrowserSearchPoints'
 
 const REFRESH_EVERY_SEARCHES = 10
 const MEASURE_EVERY_SEARCHES = 4
-
-const POINTS_MAX_SEARCHES = 100
-const POINTS_STAGNANT_LIMIT = 10
 
 const RESULT_LINK = '#b_results .b_algo h2 a[href]:visible'
 const RESULT_POOL_SIZE = 6
@@ -36,13 +30,18 @@ interface SessionStats {
 
 export class BrowserSearch extends BaseActivity {
     private searchCount = 0
-    private readonly bing = new BingSearchPage(this.bot)
+    private readonly bing = new BingSearchPage(
+        this.bot,
+        !this.bot.isMobile && this.bot.config.searchSettings.expectedSearchMax !== undefined
+            ? this.bot.accountLocale
+            : undefined
+    )
 
     async search(page: Page, isMobile: boolean): Promise<number | null> {
         const startBalance = Number(this.bot.userData.currentPoints ?? 0)
         this.bot.logger.info(isMobile, 'SEARCH-BING', `Starting Bing searches | currentBalance=${startBalance}`)
 
-        const tracker = new PointsTracker(this.bot, isMobile)
+        const tracker = new BrowserSearchPoints(this.bot, isMobile)
         try {
             const stats = await this.runSearchSession(page, isMobile, tracker)
 
@@ -68,7 +67,7 @@ export class BrowserSearch extends BaseActivity {
                         ? 'bounded-zero-point-run'
                         : completed
                           ? 'quota-complete'
-                          : 'quota-incomplete',
+                          : (tracker.stopReason ?? 'quota-incomplete'),
                     undefined,
                     stats.totalGained
                 )
@@ -111,13 +110,18 @@ export class BrowserSearch extends BaseActivity {
         return stats.totalGained
     }
 
-    private async runSearchSession(page: Page, isMobile: boolean, tracker: SearchTracker): Promise<SessionStats> {
+    private async runSearchSession(
+        page: Page,
+        isMobile: boolean,
+        tracker: BrowserSearchPoints | BonusTracker
+    ): Promise<SessionStats> {
         const stats: SessionStats = { totalGained: 0, performed: 0, stagnant: 0 }
+        const points = tracker instanceof BrowserSearchPoints ? tracker : undefined
         const source = page
         let task: BrowserTaskPage | undefined
         let stopCrashLog: (() => void) | undefined
 
-        const createSearchPage = async (): Promise<Page> => {
+        const createSearchPage = async (open = true): Promise<Page> => {
             this.bot.signal.throwIfAborted()
             await task?.close()
             stopCrashLog?.()
@@ -132,8 +136,10 @@ export class BrowserSearch extends BaseActivity {
                 )
             )
             await this.bot.sessionState.synchronize('SEARCH-COOKIE-SEED')
-            await this.bing.open(page)
-            await this.bot.browser.utils.dismissMessages(page)
+            if (open) {
+                await this.bing.open(page)
+                await this.bot.browser.utils.dismissMessages(page)
+            }
             return page
         }
         const replaceCrashedPage = async (): Promise<Page> => {
@@ -143,7 +149,9 @@ export class BrowserSearch extends BaseActivity {
         }
 
         try {
-            const ready = await tracker.prepare()
+            const ready = points?.guardEnabled
+                ? await points.prepare(await createSearchPage(false), this.bing)
+                : await tracker.prepare()
             if (!ready) return stats
 
             const queryQueue = new SearchQueryQueue(this.bot)
@@ -153,9 +161,10 @@ export class BrowserSearch extends BaseActivity {
                 return stats
             }
 
-            await createSearchPage()
+            if (!task) await createSearchPage()
 
             let nextMeasureAt = MEASURE_EVERY_SEARCHES
+            let lastMeasuredAt = 0
 
             while (!tracker.done() && stats.performed < tracker.maxSearches && stats.stagnant < tracker.stagnantLimit) {
                 this.bot.signal.throwIfAborted()
@@ -185,9 +194,11 @@ export class BrowserSearch extends BaseActivity {
                 const shouldMeasure = stats.performed >= nextMeasureAt || isLastSearch
 
                 if (shouldMeasure) {
-                    const batchGained = await tracker.measure()
+                    const batchSearches = stats.performed - lastMeasuredAt
+                    const batchGained = points ? await points.measure(batchSearches) : await tracker.measure()
                     stats.totalGained = tracker.pointsGained
                     nextMeasureAt = stats.performed + MEASURE_EVERY_SEARCHES
+                    lastMeasuredAt = stats.performed
 
                     if (batchGained !== null && batchGained > 0) {
                         stats.stagnant = 0
@@ -196,6 +207,8 @@ export class BrowserSearch extends BaseActivity {
                             tracker.context,
                             `batch pointsGained=${batchGained} | currentBalance=${this.bot.userData.currentPoints} | lastQuery="${query}" | ${tracker.progress()}`
                         )
+                    } else if (points?.rebased) {
+                        stats.stagnant = 0
                     } else {
                         stats.stagnant++
                         this.bot.logger.info(
@@ -203,6 +216,15 @@ export class BrowserSearch extends BaseActivity {
                             tracker.context,
                             `batch pointsGained=${batchGained ?? 'unknown'} | no confirmed progress ${stats.stagnant}/${tracker.stagnantLimit} | lastQuery="${query}" | ${tracker.progress()}`
                         )
+                    }
+                    if (points) {
+                        const firstBatch = stats.performed === MEASURE_EVERY_SEARCHES
+                        const canContinue = await points.checkBatch(page, batchGained, batchSearches, firstBatch)
+                        if (!canContinue) {
+                            stats.totalGained = points.pointsGained
+                            return stats
+                        }
+                        if (points.pointsGained !== stats.totalGained || points.rebased) stats.stagnant = 0
                     }
                 } else {
                     this.bot.logger.debug(
@@ -213,7 +235,11 @@ export class BrowserSearch extends BaseActivity {
                 }
             }
 
-            await tracker.measure()
+            if (points) {
+                const unmeasured = stats.performed - lastMeasuredAt
+                const gained = await points.measure(unmeasured)
+                if (unmeasured > 0) await points.checkBatch(page, gained, unmeasured, false)
+            } else await tracker.measure()
             stats.totalGained = tracker.pointsGained
             return stats
         } catch (error) {
@@ -386,89 +412,5 @@ export class BrowserSearch extends BaseActivity {
                 }
             }
         }
-    }
-}
-
-class PointsTracker implements SearchTracker {
-    readonly context = 'SEARCH-BING'
-    readonly maxSearches = POINTS_MAX_SEARCHES
-    readonly stagnantLimit = POINTS_STAGNANT_LIMIT
-
-    private missing: MissingSearchPoints = { mobilePoints: 0, desktopPoints: 0, edgePoints: 0, totalPoints: 0 }
-    pointsGained: number | null = 0
-    private baseline?: MissingSearchPoints
-    private measuredTotal = 0
-    zeroPointRun = false
-    private readonly runOnZeroPoints: boolean
-    private readonly searchProgress: SearchProgress
-
-    constructor(
-        private bot: BotContext,
-        private isMobile: boolean
-    ) {
-        this.runOnZeroPoints = this.bot.config.searchSettings.runOnZeroPoints ?? false
-        this.searchProgress = new SearchProgress(this.bot)
-    }
-
-    async prepare(): Promise<boolean> {
-        this.missing = await this.searchProgress.getMissing(this.isMobile)
-        this.baseline = this.missing
-        if (this.missing.available === false) throw new Error('Search quota unavailable')
-        this.bot.logger.info(
-            this.isMobile,
-            this.context,
-            `Search points remaining | edge=${this.missing.edgePoints} | desktop=${this.missing.desktopPoints} | mobile=${this.missing.mobilePoints}`
-        )
-
-        this.zeroPointRun = this.missing.totalPoints <= 0 && this.runOnZeroPoints
-        if (this.missing.totalPoints <= 0) {
-            if (!this.runOnZeroPoints) {
-                this.bot.logger.debug(
-                    this.isMobile,
-                    this.context,
-                    'No search points to earn, skipping (runOnZeroPoints is disabled)'
-                )
-                return false
-            }
-            this.bot.logger.info(
-                this.isMobile,
-                this.context,
-                'No search points reported, but runOnZeroPoints is enabled, searching anyway'
-            )
-        }
-        return true
-    }
-
-    async measure(): Promise<number | null> {
-        try {
-            const updated = await this.searchProgress.getMissing(this.isMobile)
-            const total = this.baseline ? this.searchProgress.gained(this.baseline, updated) : null
-            this.missing = updated
-            this.pointsGained = total
-            if (total === null || total < this.measuredTotal) {
-                this.pointsGained = null
-                return null
-            }
-            const gained = total - this.measuredTotal
-            this.measuredTotal = total
-            return gained
-        } catch (error) {
-            this.bot.signal.throwIfAborted()
-            this.pointsGained = null
-            this.bot.logger.debug(this.isMobile, this.context, `Search measurement unavailable | ${String(error)}`)
-            return null
-        }
-    }
-
-    done(): boolean {
-        return !this.zeroPointRun && this.quotaComplete()
-    }
-
-    quotaComplete(): boolean {
-        return this.missing.available !== false && this.missing.totalPoints <= 0
-    }
-
-    progress(): string {
-        return `remaining=${this.missing.totalPoints}`
     }
 }

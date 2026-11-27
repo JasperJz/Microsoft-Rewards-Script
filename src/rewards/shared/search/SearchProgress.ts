@@ -9,6 +9,7 @@ export interface SearchQuota {
     max: number
     remaining: number
     counterKey?: string
+    counterIds?: string[]
 }
 
 export interface SearchQuotas {
@@ -20,15 +21,21 @@ export interface SearchQuotas {
 export class SearchProgress {
     constructor(private readonly bot: BotContext) {}
 
-    async getCounters(): Promise<Counters> {
+    private async readStatus() {
         const dashboard = await this.bot.rewards.getDashboardData()
-        const balance = dashboard.dashboard.userStatus.availablePoints
+        const status = dashboard.dashboard.userStatus
+        const balance = status.availablePoints
         if (this.bot.userData && Number.isFinite(balance)) this.bot.userData.currentPoints = balance
-        return dashboard.dashboard.userStatus.counters
+        return status
+    }
+
+    async getCounters(): Promise<Counters> {
+        return (await this.readStatus()).counters
     }
 
     async getMissing(isMobile: boolean): Promise<MissingSearchPoints> {
-        return this.calculateMissing(await this.getCounters(), isMobile)
+        const { counters, availablePoints } = await this.readStatus()
+        return { ...this.calculateMissing(counters, isMobile), availablePoints }
     }
 
     calculateMissing(counters: Counters, isMobile: boolean): MissingSearchPoints {
@@ -45,6 +52,10 @@ export class SearchProgress {
         return {
             available: selected.every(quota => quota.available),
             earnedPoints: selected.reduce((sum, quota) => sum + quota.earned, 0),
+            maxPoints: selected.reduce((sum, quota) => sum + quota.max, 0),
+            counterIdentity: JSON.stringify(selected.map(quota => quota.counterIds)),
+            counterCount: selected.reduce((sum, quota) => sum + (quota.counterIds?.length ?? 0), 0),
+            desktopMax: quotas.desktop.available ? quotas.desktop.max : undefined,
             counterKey: JSON.stringify(selected.map(quota => quota.counterKey)),
             mobilePoints,
             desktopPoints,
@@ -85,7 +96,7 @@ export class SearchProgress {
         for (const counter of counters) {
             const max = pointValue(counter.pointProgressMax)
             const earned = promotionProgress(counter)
-            if (max === null || earned === null || earned > max)
+            if (counter.pointProgressMaxKnown === false || max === null || earned === null || earned > max)
                 return { available: false, earned: 0, max: 0, remaining: 0 }
             quota.earned += earned
             quota.max += max
@@ -93,6 +104,7 @@ export class SearchProgress {
             identities.push(JSON.stringify([counter.offerId, counter.name, max]))
         }
         quota.counterKey = JSON.stringify(identities.sort())
+        quota.counterIds = counters.map(counter => counter.offerId).sort()
         return quota
     }
 

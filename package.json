@@ -11,6 +11,7 @@
         "pre-build": "npm ci --include=dev && npm run install:browser",
         "install:browser": "patchright install chromium",
         "build": "rimraf dist && tsc && node ./scripts/main/copyAssets.js",
+        "test": "npm run build && node --test",
         "start": "node ./dist/index.js",
         "ts-start": "ts-node ./src/index.ts",
         "dev": "ts-node ./src/index.ts -dev",

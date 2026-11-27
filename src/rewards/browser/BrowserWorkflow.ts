@@ -9,6 +9,7 @@ import { executionContext } from '../../core/ExecutionContext'
 import { markConfirmedBrowserOffers } from './BrowserTaskPass'
 import { EdgeTask } from '../shared/edge/EdgeTask'
 import { BrowserSearchApiReport } from './search/BrowserSearchApiReport'
+import { alignBingMarketCookies, readBingMarketCookieFields } from './search/BingMarketCookies'
 
 interface MobileResult {
     mobilePoints: number | null
@@ -26,6 +27,9 @@ export class BrowserWorkflow implements AccountWorkflow {
     async run(account: Account, initialData: RewardsState): Promise<AccountRunResult> {
         const initialPoints = initialData.dashboard.userStatus.availablePoints
         const parallel = this.bot.config.searchSettings.parallelSearching
+        const guarded =
+            this.bot.config.workers.doDesktopSearch && this.bot.config.searchSettings.expectedSearchMax !== undefined
+        let allowOtherSearches = !guarded
         let desktopPoints: number | null = 0
         let mobile: MobileResult = { mobilePoints: 0, bonusPoints: 0 }
         let finalPoints: number
@@ -51,34 +55,62 @@ export class BrowserWorkflow implements AccountWorkflow {
                     locale: this.bot.accountLocale.locale
                 }
             )
+            if (guarded) await this.alignMarket(false)
             this.edgeBrowsing.start(initialData)
             const taskData = await this.runWebTasks(initialData)
             const plan = await this.plan(taskData)
             this.bot.logger.debug(
                 'main',
                 'BROWSER-MODE',
-                parallel
-                    ? 'Parallel searching: desktop searches while mobile runs app tasks, remaining tasks and searches'
-                    : 'Sequential sessions: finish and close desktop before opening mobile'
+                guarded
+                    ? 'Quota guard enabled: finish desktop and mobile Rewards tasks before desktop searches'
+                    : parallel
+                      ? 'Parallel searching: desktop searches while mobile runs app tasks, remaining tasks and searches'
+                      : 'Sequential sessions: finish and close desktop before opening mobile'
             )
 
             const runDesktop = async (): Promise<void> => {
+                const resultCount = this.bot.activityResults.length
                 try {
-                    if (plan.doDesktop) desktopPoints = await this.bot.searchManager.searchDesktop(account)
+                    if (guarded || plan.doDesktop) desktopPoints = await this.bot.searchManager.searchDesktop(account)
+                    if (guarded) {
+                        const quotaBlocked = this.bot.activityResults
+                            .slice(resultCount)
+                            .some(
+                                result =>
+                                    result.activity === 'search' &&
+                                    result.platform === 'desktop' &&
+                                    result.reason.startsWith('search-quota-')
+                            )
+                        allowOtherSearches = desktopPoints !== null && !quotaBlocked
+                    }
                 } finally {
-                    if (!this.bot.signal.aborted) apiReportPoints = await apiSearchReport.run(account)
+                    if (allowOtherSearches && !this.bot.signal.aborted)
+                        apiReportPoints = await apiSearchReport.run(account)
                 }
             }
 
-            if (parallel) {
-                const results = await Promise.allSettled([
-                    runDesktop(),
-                    (async () => {
-                        if (plan.needsMobileSession) mobile = await this.runMobile(account, plan, taskData)
-                    })()
-                ])
-                const failed = results.find(result => result.status === 'rejected')
-                if (failed?.status === 'rejected') throw failed.reason
+            if (guarded || parallel) {
+                if (guarded) {
+                    if (plan.needsMobileSession) {
+                        mobile = await this.runMobile(account, plan, taskData, {
+                            alignMarket: true,
+                            beforeSearches: async () => {
+                                await executionContext.run({ isMobile: false, account }, runDesktop)
+                                return allowOtherSearches
+                            }
+                        })
+                    } else await runDesktop()
+                } else {
+                    const results = await Promise.allSettled([
+                        runDesktop(),
+                        (async () => {
+                            if (plan.needsMobileSession) mobile = await this.runMobile(account, plan, taskData)
+                        })()
+                    ])
+                    const failed = results.find(result => result.status === 'rejected')
+                    if (failed?.status === 'rejected') throw failed.reason
+                }
                 finalPoints = await this.finishBalance()
                 if (this.edgeBrowsing.running) {
                     await this.edgeBrowsing.wait()
@@ -100,9 +132,11 @@ export class BrowserWorkflow implements AccountWorkflow {
                 await this.bot.sessions.closePlatform(account, false)
 
                 if (mobilePlan.needsMobileSession) {
-                    mobile = await this.runMobile(account, mobilePlan, afterDesktop, async () => {
-                        await this.edgeBrowsing.wait()
-                        finalPoints = await this.finishBalance()
+                    mobile = await this.runMobile(account, mobilePlan, afterDesktop, {
+                        finish: async () => {
+                            await this.edgeBrowsing.wait()
+                            finalPoints = await this.finishBalance()
+                        }
                     })
                 } else {
                     this.bot.logger.debug(
@@ -128,7 +162,7 @@ export class BrowserWorkflow implements AccountWorkflow {
             return { initialPoints, collectedPoints }
         } finally {
             try {
-                if (!this.bot.signal.aborted) await apiSearchReport.run(account)
+                if (allowOtherSearches && !this.bot.signal.aborted) await apiSearchReport.run(account)
             } finally {
                 await this.edgeBrowsing.cancel()
             }
@@ -139,7 +173,7 @@ export class BrowserWorkflow implements AccountWorkflow {
         account: Account,
         plan: BrowserPlan,
         data: RewardsState,
-        finish?: () => Promise<void>
+        options?: { alignMarket?: boolean; beforeSearches?: () => Promise<boolean>; finish?: () => Promise<void> }
     ): Promise<MobileResult> {
         return executionContext.run({ isMobile: true, account }, async () => {
             try {
@@ -150,18 +184,42 @@ export class BrowserWorkflow implements AccountWorkflow {
                     `Mobile opened for: ${plan.mobileSessionReasons.join(', ')}`
                 )
                 await this.runAppTasks()
+                if (options?.alignMarket) await this.alignMarket(true)
                 await this.runWebTasks(data)
+                if (options?.beforeSearches && !(await options.beforeSearches())) {
+                    this.bot.logger.info(
+                        true,
+                        'BROWSER-MODE',
+                        'Skipped mobile quota and bonus searches after desktop quota guard stopped'
+                    )
+                    return { mobilePoints: 0, bonusPoints: 0 }
+                }
                 const searches = await this.plan()
                 const result: MobileResult = {
                     mobilePoints: searches.doMobile ? await this.bot.searchManager.searchMobile(account) : 0,
                     bonusPoints: searches.doBonusSearches ? await this.bot.searchManager.bonusMobile(account) : 0
                 }
-                await finish?.()
+                await options?.finish?.()
                 return result
             } finally {
                 await this.bot.sessions.closePlatform(account, true)
             }
         })
+    }
+
+    private async alignMarket(isMobile: boolean): Promise<void> {
+        const platform = isMobile ? 'Mobile' : 'Desktop'
+        const tag = `${platform.toUpperCase()}-MARKET-ALIGNMENT`
+        const context = this.bot.requirePage(isMobile).context()
+        await alignBingMarketCookies(context, this.bot.accountLocale)
+        if (!(await this.bot.sessionState.synchronize(tag)))
+            throw new Error(`Could not synchronize aligned ${platform} Bing cookies`)
+        const marketFields = await readBingMarketCookieFields(context).catch(() => 'unknown')
+        this.bot.logger.info(
+            isMobile,
+            tag,
+            `Bing market cookies aligned | target=${this.bot.accountLocale.locale} | _EDGE_S.market=${marketFields}`
+        )
     }
 
     private async plan(data?: RewardsState): Promise<BrowserPlan> {

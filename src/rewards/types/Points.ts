@@ -17,6 +17,11 @@ export interface AppEarnablePoints {
 export interface MissingSearchPoints {
     available?: boolean
     earnedPoints?: number
+    maxPoints?: number
+    availablePoints?: number
+    counterIdentity?: string
+    counterCount?: number
+    desktopMax?: number
     counterKey?: string
     mobilePoints: number
     desktopPoints: number

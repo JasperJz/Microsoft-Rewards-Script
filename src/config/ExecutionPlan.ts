@@ -4,6 +4,7 @@ export function describeExecutionPlan(config: Config) {
     const appTasks = ['doDailyCheckIn', 'doAppPromotions', 'doReadToEarn'] as const
     const appApiWorkers = appTasks.filter(name => config.workers[name])
     const browser = config.rewardsMode === 'browser'
+    const guarded = browser && config.workers.doDesktopSearch && config.searchSettings.expectedSearchMax !== undefined
     const desktopRequirements = browser ? ['rendered Rewards tasks'] : []
     const mobileRequirements = browser ? ['rendered Rewards tasks'] : []
     const session = (reasons: string[]) =>
@@ -13,9 +14,11 @@ export function describeExecutionPlan(config: Config) {
 
     let mobileSignIn = 'Signs in after desktop when needed, before activities start.'
     if (browser) {
-        mobileSignIn = config.searchSettings.parallelSearching
-            ? 'Opens alongside desktop searches when needed.'
-            : 'Opens after desktop work and browser cleanup when needed.'
+        mobileSignIn = guarded
+            ? 'Opens before desktop searches to finish mobile Rewards tasks when needed.'
+            : config.searchSettings.parallelSearching
+              ? 'Opens alongside desktop searches when needed.'
+              : 'Opens after desktop work and browser cleanup when needed.'
     }
 
     return {
@@ -34,7 +37,20 @@ export function describeExecutionPlan(config: Config) {
             browser && config.experimental.browserSearchApiReport
                 ? 'once-if-search-streak-incomplete-after-desktop-searches'
                 : 'disabled',
-        browserTaskOrder: browser ? ['flyout', 'earn-remaining', 'search', 'final-claims-and-balance', 'close'] : [],
+        browserTaskOrder: guarded
+            ? [
+                  'flyout',
+                  'earn-remaining',
+                  'mobile-tasks',
+                  'desktop-quota-guard',
+                  'desktop-search',
+                  'mobile-search',
+                  'final-claims-and-balance',
+                  'close'
+              ]
+            : browser
+              ? ['flyout', 'earn-remaining', 'search', 'final-claims-and-balance', 'close']
+              : [],
         globalTimeout: config.globalTimeout,
         ignoredSettings: browser
             ? []

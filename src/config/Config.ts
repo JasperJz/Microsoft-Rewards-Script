@@ -38,6 +38,10 @@ export interface ConfigSearchSettings {
     parallelSearching: boolean
     clusterSearch: boolean
     useAccountLocale: boolean
+    expectedSearchMax?: number
+    onUnexpectedSearchMax?: 'warmup_retry' | 'abort' | 'continue'
+    expectedPointsPerSearch?: number
+    searchQuotaRecheckDelays?: (number | string)[]
     queryEngines: QueryEngineEntry[]
     searchResultVisitTime: number | string
     searchDelay: ConfigDelay

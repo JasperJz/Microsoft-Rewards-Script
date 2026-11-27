@@ -343,6 +343,20 @@ Set these fields inside `searchSettings`.
 
 **Search behavior**
 
+Browser mode can opt into desktop quota protection with `searchSettings.expectedSearchMax`.
+It aligns the Bing market cookies in each active browser before that browser's web task pass. It runs the enabled
+desktop and mobile Rewards task passes before regular searches. The desktop guard opens Bing using the account locale and reads
+the current desktop quota. Each market retry reopens Bing and refreshes `/earn` before checking the quota. If the guard stops
+the run's desktop searches, it also pauses the mobile and bonus search workers and the experimental
+API search report for that account run.
+
+| Optional `searchSettings` field | Default              | Purpose                                                                                                                                                                                                |
+| ------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `expectedSearchMax`             | Unset                | Minimum desktop quota required to start searches.                                                                                                                                                      |
+| `onUnexpectedSearchMax`         | `warmup_retry`       | Warm the market and retry up to twice more on a mismatch, waiting 15 seconds and then 45 seconds. `abort` stops on an initial mismatch. `continue` allows a readable quota below the expected maximum. |
+| `expectedPointsPerSearch`       | Unset                | Pause if the first full desktop batch earns a positive average below this rate. Also enables a daily credit-count estimate when the quota supports it.                                                 |
+| `searchQuotaRecheckDelays`      | `["15sec", "30sec"]` | Up to three successive waits before reading the quota again without submitting searches.                                                                                                               |
+
 - Explore's budget is shared across flyout, earn and mobile passes; failures count.
 - The budget resets for the next account run.
 - Regular/bonus browser submissions allow up to five attempts per query.
